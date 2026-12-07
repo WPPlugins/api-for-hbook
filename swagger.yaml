@@ -1,0 +1,1961 @@
+openapi: 3.0.3
+
+info:
+  title: API for HBook
+  version: 0.8.0
+  description: |
+    AI-facing REST API for the HBook booking plugin — accommodation catalog,
+    availability, pricing, coupons, quote-committed reservation creation and
+    reservation read-back.
+
+    All routes live under the `hbook-ai/v1` namespace on the WordPress REST
+    API (`{site}/wp-json`).
+
+    ## Authentication
+
+    The catalog (`GET /accommodations`, `GET /accommodations/{id}`,
+    `GET /languages`, `GET /customer-fields`) is public — no credential
+    required. Everything else takes Bearer API keys
+    (`Authorization: Bearer hai_...`), issued and revoked via WP-CLI
+    (`wp hbook-ai-key create|revoke`). Every key carries one or more
+    scopes:
+
+    | Scope   | Grants                                                            |
+    |---------|-------------------------------------------------------------------|
+    | `read`  | availability, price, coupons, reservation read-back               |
+    | `quote` | `POST /quotes`, `GET /quotes/{id}`                                |
+    | `book`  | `POST /reservations`                                              |
+
+    A **client label** groups several keys under one identity: quotes and
+    idempotency keys bind to the client, not to individual keys. HTTPS is
+    required (403 `https_required`) outside local/development environments.
+
+    Every 401 answers with `WWW-Authenticate: Bearer
+    resource_metadata="..."` pointing at the RFC 9728 protected-resource
+    metadata (`GET /hbook-ai/v1/oauth-protected-resource.json`, or the
+    `/.well-known/oauth-protected-resource` lookup), which advertises the
+    authorization servers OAuth clients should use — empty until an issuer
+    is configured, since API keys are the credential today.
+
+    ## Rate limits
+
+    Fixed 60-second windows: `read` 120/min, `quote` 10/min, `book` 5/min per
+    key and scope, plus 240/min per IP (charged even for unauthenticated
+    requests). Exceeding a window returns 429 `rate_limited`
+    (`data.retry_after`, seconds).
+
+    ## Error model
+
+    Every error is the WordPress `WP_Error` envelope:
+
+    ```json
+    {
+      "code": "<stable_id>",
+      "message": "Human-readable message.",
+      "data": { "status": 400, "details": ["<stable_id>", ...] }
+    }
+    ```
+
+    The stable machine-readable contract is `code` plus `data.details[]`
+    entries. Validation failures use `code: validation_failed` with per-field
+    codes in `data.details[]`; business-rule failures carry their own `code`.
+    Rich payloads (drift totals, allowed languages, retry hints) ride along in
+    `data`. Errors never leak customer or reservation data.
+
+    ## Booking flow (quote → commit)
+
+    1. `POST /quotes` — issue an expiring (20 min TTL), single-use quote bound
+       to the authenticated client.
+    2. Present the quote totals to the guest and obtain explicit approval.
+    3. `POST /reservations` — commit with `quote_id`, a client-chosen
+       `idempotency_key`, `guest_approved: true` and validated `guest` details.
+
+    Safety is enforced server-side: quote binding and lifecycle, guest
+    approval, idempotent retries (safe to retry with the same key; a different
+    payload on the same key is a 409), a pre-create price-drift guard
+    (re-approval required on change) and unknown-outcome recovery. Quote and
+    pricing totals are computed with HBook's own pricing primitives.
+
+    ## MCP & agentic discovery
+
+    The same surface is exposed to agents over the Model Context Protocol
+    (`POST /hbook-ai/v1/mcp`, protocol revision 2026-07-28, streamable HTTP,
+    stateless) with one tool per endpoint. Tool calls dispatch onto these
+    REST routes: identical keys, scopes, rate limits and error envelopes.
+    The site's agentic resources are advertised per the ARD spec at
+    `/.well-known/ard.json` (REST fallback `GET /hbook-ai/v1/ard.json`);
+    this document is served at `GET /hbook-ai/v1/openapi.json`.
+  license:
+    name: GPL-2.0-or-later
+    url: https://www.gnu.org/licenses/gpl-2.0.html
+
+servers:
+  - url: "https://{site}/wp-json"
+    description: WordPress site running the API for HBook plugin
+    variables:
+      site:
+        default: example.com
+        description: Host (and optional path) of the WordPress site
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Catalog
+    description: Accommodation types and configured extras
+  - name: Availability & pricing
+    description: Stay search, price computation and coupons (read scope)
+  - name: Quotes
+    description: Quote lifecycle (quote scope)
+  - name: Reservations
+    description: Quote-committed booking and read-back (book / read scope)
+  - name: Discovery
+    description: Guest form-field schema, supported languages and agentic discovery
+  - name: MCP
+    description: Model Context Protocol endpoint for agents (streamable HTTP)
+
+paths:
+  /hbook-ai/v1/accommodations:
+    get:
+      tags: [Catalog]
+      summary: List accommodation types
+      description: Public catalog route — no credential required (a presented API key is honored for its own rate-limit budget).
+      operationId: listAccommodations
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Lang"
+      responses:
+        "200":
+          description: Paginated accommodation list for the resolved language.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, page, per_page, language, available_languages]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Accommodation"
+                  total:
+                    type: integer
+                    description: Total number of accommodations across all pages.
+                  page:
+                    type: integer
+                  per_page:
+                    type: integer
+                  language:
+                    type: string
+                    description: Language slug the text fields were rendered in.
+                  available_languages:
+                    type: array
+                    description: Active language slugs (the `lang` vocabulary; see GET /languages).
+                    items:
+                      type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/accommodations/{id}:
+    get:
+      tags: [Catalog]
+      summary: Get one accommodation type (with configured extras)
+      description: Public catalog route — no credential required.
+      operationId: getAccommodation
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Accommodation type id (WordPress post id).
+          schema:
+            type: integer
+            minimum: 1
+        - $ref: "#/components/parameters/Lang"
+      responses:
+        "200":
+          description: |
+            Accommodation metadata plus `options` — exactly the extras set the
+            pricing and booking endpoints accept (option/choice-id discovery).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccommodationDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/availability:
+    post:
+      tags: [Availability & pricing]
+      summary: Check stay availability across accommodation types
+      description: |
+        Mirrors the website's guest search: occupancy + inventory, then
+        bookability rules, then a successful price computation
+        (`available = occupancy+inventory AND bookable AND priceable`).
+      operationId: checkAvailability
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StaySearch"
+      responses:
+        "200":
+          description: One result row per occupancy/inventory candidate.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailabilityResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/price:
+    post:
+      tags: [Availability & pricing]
+      summary: Compute a price for one accommodation type
+      description: |
+        Stateless price composition (no quote is stored). Rule-violating stays
+        are rejected (`rule_violation`) even when a number could be computed.
+        A supplied `coupon_code` that does not apply to the stay yields
+        `invalid_coupon`.
+      operationId: calculatePrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PriceRequest"
+      responses:
+        "200":
+          description: Structured price quote.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Quote"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableRule"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/coupons/validate:
+    post:
+      tags: [Availability & pricing]
+      summary: Validate a coupon code for a stay
+      operationId: validateCoupon
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CouponValidateRequest"
+      responses:
+        "200":
+          description: The coupon is valid for the given stay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CouponValidateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: |
+            `code: invalid_coupon` — the coupon does not exist or is not valid
+            for this stay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: invalid_coupon
+                message: Coupon is not valid for this stay.
+                data:
+                  status: 422
+                  details: []
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/quotes:
+    post:
+      tags: [Quotes]
+      summary: Issue an expiring, single-use quote
+      description: |
+        Computes the price with HBook's pricing primitives, snapshots
+        availability and stores the quote for 20 minutes
+        (`ReservationService::QUOTE_TTL` = 1200 s), bound to the authenticated
+        client. Quotes are single-use: committing consumes them.
+      operationId: createQuote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuoteCreateRequest"
+      responses:
+        "201":
+          description: Quote issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuoteEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            `code: sold_out` — no availability for the requested stay
+            (occupancy + inventory check failed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: sold_out
+                message: No availability for the requested stay.
+                data:
+                  status: 409
+                  details: []
+        "422":
+          $ref: "#/components/responses/UnprocessableRule"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/quotes/{id}:
+    get:
+      tags: [Quotes]
+      summary: Retrieve a quote
+      description: |
+        Quotes are bound to the client that issued them; a quote issued by
+        another client is reported as `quote_not_found`.
+      operationId: getQuote
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Server-issued quote id (`qt_` + 32 hex chars).
+          schema:
+            $ref: "#/components/schemas/QuoteId"
+      responses:
+        "200":
+          description: |
+            Quote record. `state` is `open`, `consumed` (already used to book)
+            or `expired` (past its TTL).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuoteRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            `code: quote_not_found` — unknown quote, or a quote belonging to a
+            different client.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: quote_not_found
+                message: Unknown quote.
+                data:
+                  status: 404
+                  details: []
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/reservations:
+    post:
+      tags: [Reservations]
+      summary: Create a reservation from an approved quote
+      description: |
+        Commits a quote to a real HBook reservation through HBook's own
+        booking workflow. Server-side enforcement: explicit guest approval
+        (`guest_approved` must be boolean `true`), single-use quote lifecycle,
+        idempotency (same `idempotency_key` + payload replays the recorded
+        response verbatim, including recorded failures; a different payload on
+        the same key is a 409), a pre-create price-drift guard (re-approval
+        required if totals changed) and unknown-outcome recovery (retrying
+        with the same key resolves a lost response safely).
+
+        Recorded failures are replayed as errors with their original status
+        and code.
+      operationId: createReservation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReservationCreateRequest"
+      responses:
+        "201":
+          description: Reservation created (outcome `created`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReservationCreated"
+        "200":
+          description: |
+            Reservation recovered from an earlier unknown-outcome attempt
+            (outcome `recovered`), or an idempotent replay of the recorded 2xx
+            response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReservationCreated"
+        "400":
+          description: |
+            `validation_failed` (bad payload, see `data.details[]`) or
+            `approval_required` (`guest_approved` is not boolean `true`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                validationFailed:
+                  value:
+                    code: validation_failed
+                    message: Guest details are invalid.
+                    data:
+                      status: 400
+                      details: [invalid_email, missing_required_field]
+                approvalRequired:
+                  value:
+                    code: approval_required
+                    message: "Explicit guest approval is required (guest_approved: true)."
+                    data:
+                      status: 400
+                      details: []
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`code: quote_not_found` — unknown quote for this client."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: quote_not_found
+                message: Unknown quote.
+                data:
+                  status: 404
+                  details: []
+        "409":
+          description: |
+            Conflict. Possible codes:
+
+            * `quote_consumed` — the quote has already been used.
+            * `idempotency_key_conflict` — the key was used with a different
+              payload.
+            * `idempotency_in_progress` — another attempt with this key is
+              being processed.
+            * `booking_in_progress` — another booking for the same
+              accommodation and dates is being processed (retryable).
+            * `sold_out` — the handler rejected the booking because the
+              accommodation is no longer available; the quote is released and
+              may be re-quoted.
+            * `price_drift` — quoted totals changed since the quote was
+              issued; nothing was booked, obtain a fresh quote and re-approve.
+              `data.fields`, `data.expected` and `data.actual` carry the
+              discrepancy.
+            * `price_discrepancy` — the reservation WAS created but at
+              different totals than quoted and has been parked in `pending`
+              for review. `data.reservation`, `data.access_token`,
+              `data.quote_totals` and `data.actual_totals` are included.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                priceDrift:
+                  value:
+                    code: price_drift
+                    message: Quoted totals changed since the quote was issued; re-approval is required.
+                    data:
+                      status: 409
+                      details: []
+                      fields: [total, deposit]
+                      expected: { total: 240.0, deposit: 72.0 }
+                      actual: { total: 260.0, deposit: 78.0 }
+                priceDiscrepancy:
+                  value:
+                    code: price_discrepancy
+                    message: The reservation was created at different totals than quoted and is pending review.
+                    data:
+                      status: 409
+                      details: []
+                      reservation:
+                        id: 42
+                        reference: aB3xK9
+                        status: pending
+                        derived_state: pending
+                        check_in: "2026-12-20"
+                        check_out: "2026-12-24"
+                        nights: 4
+                        accommodation_id: 12
+                        accom_num: 1
+                        adults: 2
+                        children: 0
+                        price: 260.0
+                        deposit: 78.0
+                        paid: 0.0
+                        amount_to_pay: 260.0
+                        currency: EUR
+                        payment_type: ""
+                        language: fr_FR
+                        coupon: null
+                        options: []
+                        fees: []
+                        additional_info: {}
+                        guest:
+                          email: guest@example.com
+                          fields:
+                            first_name: Ada
+                            last_name: Lovelace
+                        received_on: "2026-11-29 14:05:12"
+                      access_token: rt_9f2c...
+                      quote_totals: { total: 240.0, deposit: 72.0 }
+                      actual_totals: { total: 260.0, deposit: 78.0 }
+                idempotencyConflict:
+                  value:
+                    code: idempotency_key_conflict
+                    message: This idempotency key was already used with a different payload.
+                    data:
+                      status: 409
+                      details: []
+        "410":
+          description: "`code: quote_expired` — this quote has expired; issue a new one."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: quote_expired
+                message: This quote has expired.
+                data:
+                  status: 410
+                  details: []
+        "422":
+          $ref: "#/components/responses/UnprocessableRule"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          description: |
+            `code: adapter_invalid_response` — the booking handler returned an
+            empty or unrecognized response and the outcome is unknown. Nothing
+            can be assumed; retry with the SAME `idempotency_key` to resolve it
+            safely (`data.retryable: true`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: adapter_invalid_response
+                message: The booking handler returned an empty response and the outcome is unknown. Retry with the same idempotency key to resolve it safely.
+                data:
+                  status: 502
+                  details: []
+                  retryable: true
+        "504":
+          description: |
+            `code: outcome_unknown` — transport failure to the booking
+            handler; outcome unknown. Retry with the SAME `idempotency_key`
+            (`data.retryable: true`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: outcome_unknown
+                message: The booking attempt did not complete and the outcome is unknown. Retry with the same idempotency key to resolve it safely.
+                data:
+                  status: 504
+                  details: []
+                  retryable: true
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/reservations/{reference}:
+    get:
+      tags: [Reservations]
+      summary: Retrieve a reservation (access-token protected)
+      description: |
+        Requires BOTH the `read` scope on the API key AND the one-time
+        reservation access token (returned by `POST /reservations`) in the
+        `X-Reservation-Token` header. The alphanum reference alone is never
+        sufficient.
+      operationId: getReservation
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: reference
+          in: path
+          required: true
+          description: Reservation reference (HBook alphanum id).
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9]{4,16}$"
+        - name: X-Reservation-Token
+          in: header
+          required: true
+          description: Reservation access token issued with the reservation.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Reservation presentation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reservation"
+        "401":
+          description: "`code: invalid_access_token` — missing/invalid reservation access token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: invalid_access_token
+                message: A valid reservation access token is required.
+                data:
+                  status: 401
+                  details: []
+        "403":
+          description: "`code: access_token_revoked` — this access token has been revoked."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: access_token_revoked
+                message: This reservation access token has been revoked.
+                data:
+                  status: 403
+                  details: []
+        "404":
+          description: "`code: reservation_not_found` — unknown reservation."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: reservation_not_found
+                message: Unknown reservation.
+                data:
+                  status: 404
+                  details: []
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/customer-fields:
+    get:
+      tags: [Discovery]
+      summary: Guest form-field schema discovery
+      description: |
+        HBook's configured customer and additional-booking-info form fields,
+        as enforced on `POST /reservations`. Field ids in `guest.fields` and
+        `guest.additional_info` must come from this endpoint. Public — no
+        credential required (the fields are shown on the site's own booking
+        form).
+      operationId: getCustomerFields
+      security: []
+      responses:
+        "200":
+          description: Configured field schema.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerFields"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/languages:
+    get:
+      tags: [Discovery]
+      summary: Supported-language discovery
+      description: |
+        The active languages the `lang` parameter accepts — Polylang / WPML
+        shaped identically, or the single site language without a multilingual
+        plugin. Slugs and locales both resolve (see the `lang` parameter);
+        requests without `lang` use the default language. Public — no
+        credential required.
+      operationId: getLanguages
+      security: []
+      responses:
+        "200":
+          description: Active languages and the `lang` vocabulary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Languages"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/mcp:
+    post:
+      tags: [MCP]
+      summary: MCP endpoint (JSON-RPC 2.0, streamable HTTP)
+      description: |
+        The Model Context Protocol endpoint (protocol revision 2026-07-28,
+        stateless). One JSON-RPC message per POST — `server/discover`,
+        `tools/list` or `tools/call` — answered with a single
+        `application/json` object; tool calls dispatch onto the REST routes
+        of this API with the same keys, scopes, rate limits and error
+        envelopes. Requests must carry the `MCP-Protocol-Version`,
+        `Mcp-Method` and (for `tools/call`) `Mcp-Name` headers plus the
+        required `_meta` protocol fields. GET and DELETE return 405 (this
+        server offers no server-initiated streams and uses no sessions).
+      operationId: mcpEndpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 request or notification.
+              properties:
+                jsonrpc:
+                  type: string
+                  const: "2.0"
+                id:
+                  description: Request id — string or integer (absent for notifications).
+                  oneOf:
+                    - type: string
+                    - type: integer
+                method:
+                  type: string
+                  enum: [server/discover, tools/list, tools/call]
+                params:
+                  type: object
+                  description: Method params with the required _meta protocol fields.
+              required: [jsonrpc, method]
+      responses:
+        "200":
+          description: |
+            JSON-RPC response: either a result (`resultType: "complete"`)
+            or a JSON-RPC error object. Tool execution failures are results
+            with `isError: true` carrying the stable error envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: Notification accepted (empty body).
+        "400":
+          description: |
+            JSON-RPC error: `code` is `-32700` (parse error), `-32600`
+            (invalid request), `-32602` (invalid params), `-32020`
+            (HeaderMismatch) or `-32022` (UnsupportedProtocolVersion, with
+            `data.supported`).
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`code: -32601` (method not found)."
+          content:
+            application/json:
+              schema:
+                type: object
+        "405":
+          description: "`code: mcp_method_not_allowed` — only POST is served."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "406":
+          description: "`code: mcp_not_acceptable` — Accept must list application/json and text/event-stream."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: "`code: mcp_payload_too_large` — request body exceeds 64 KiB."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /hbook-ai/v1/ard.json:
+    get:
+      tags: [Discovery]
+      summary: ARD manifest (Agentic Resource Discovery)
+      description: |
+        The site's agentic resource catalog: ARD entries for the MCP server
+        and this REST API, for discovery services to index. Public — no API
+        key. Where pretty permalinks are enabled the same manifest is served
+        at `/.well-known/ard.json` (with `Access-Control-Allow-Origin: *`).
+      operationId: getArdManifest
+      responses:
+        "200":
+          description: The ARD manifest.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArdManifest"
+
+  /hbook-ai/v1/openapi.json:
+    get:
+      tags: [Discovery]
+      summary: This OpenAPI document
+      description: |
+        The OpenAPI description of this API as JSON, the artifact the ARD
+        manifest advertises as `application/openapi+json`. Public — no API
+        key.
+      operationId: getOpenApiDocument
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: "`code: openapi_unavailable` — the document is not installed."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /hbook-ai/v1/oauth-protected-resource.json:
+    get:
+      tags: [Discovery]
+      summary: OAuth protected-resource metadata (RFC 9728)
+      description: |
+        Where this API's authorization lives: the document every 401's
+        `WWW-Authenticate: Bearer resource_metadata="..."` challenge points
+        at. Lists the `authorization_servers` OAuth clients should use
+        (empty until an issuer is configured — API keys are the credential
+        today), the `scopes_supported` (`read`, `quote`, `book`) and that
+        Bearer tokens travel in the `Authorization` header. Public — no API
+        key. Where pretty permalinks are enabled the same documents are
+        served at `/.well-known/oauth-protected-resource[/wp-json/hbook-ai/v1[/mcp]]`
+        (one document per resource identifier, RFC 9728 §3.1), with
+        `Access-Control-Allow-Origin: *`.
+      operationId: getProtectedResourceMetadata
+      security: []
+      parameters:
+        - name: resource
+          in: query
+          description: |
+            Resource identifier to describe (RFC 8707). Default: the REST
+            API itself. Recognized values: the API base URL and the MCP
+            endpoint URL (`{site}/wp-json/hbook-ai/v1/mcp`).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The protected-resource metadata document.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProtectedResourceMetadata"
+        "404":
+          description: "`code: not_found` — unknown resource identifier."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+components:
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: hai_<hex>
+      description: |
+        API key as `Authorization: Bearer hai_...`. Keys are created via
+        WP-CLI (`wp hbook-ai-key create --scope=quote,book --client=agent-1`)
+        and carry the `read`, `quote` and/or `book` scopes.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      description: Page number (default 1).
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PerPage:
+      name: per_page
+      in: query
+      description: Items per page (default 20, max 100).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Lang:
+      name: lang
+      in: query
+      description: |
+        Language for text fields: the site language slug (e.g. `fr`) or locale
+        (e.g. `fr_FR`) — supported values: `GET /languages`. Default: the site
+        default language. Untranslated text falls back to the default language
+        with `language_fallback: true`. An inactive language yields
+        `unsupported_language` (`data.allowed` lists the active slugs).
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: |
+        `code: validation_failed` — request validation failed; per-field
+        stable codes are listed in `data.details[]`. Also returned for
+        `code: unsupported_language` (400) with `data.allowed`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            validationFailed:
+              value:
+                code: validation_failed
+                message: Request validation failed.
+                data:
+                  status: 400
+                  details: [invalid_date_format, invalid_guest_count]
+            unsupportedLanguage:
+              value:
+                code: unsupported_language
+                message: Unsupported language.
+                data:
+                  status: 400
+                  details: []
+                  allowed: [en, fr, de]
+    Unauthorized:
+      description: |
+        `hbook_ai_unauthorized` — missing, invalid or revoked API key, or the
+        key lacks the required scope (`read`, `quote` or `book`). Always
+        carries `WWW-Authenticate: Bearer resource_metadata="..."` pointing
+        at the RFC 9728 protected-resource metadata.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: hbook_ai_unauthorized
+            message: A valid API key with the 'read' scope is required.
+            data:
+              status: 401
+              details: []
+    Forbidden:
+      description: "`code: https_required` — HTTPS is required for this API."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: https_required
+            message: HTTPS is required for this API.
+            data:
+              status: 403
+              details: []
+    NotFound:
+      description: "`code: not_found` — unknown resource."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: not_found
+            message: Unknown accommodation.
+            data:
+              status: 404
+              details: []
+    UnprocessableRule:
+      description: |
+        Business-rule rejection. Possible codes: `rule_violation` (stay
+        violates booking rules — min/max nights, arrival days, booking window),
+        `unpriceable` (HBook could not compute a price for the stay),
+        `invalid_coupon` (coupon not valid for this stay, `/price` and
+        `/quotes`), `malformed_option` (bad `options` entry, e.g. unknown or
+        duplicated option/choice), `adapter_error`/`sold_out`/`unpriceable`
+        (translated booking-handler rejections on `/reservations`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            ruleViolation:
+              value:
+                code: rule_violation
+                message: Stay violates booking rules.
+                data:
+                  status: 422
+                  details: []
+            unpriceable:
+              value:
+                code: unpriceable
+                message: Could not calculate price.
+                data:
+                  status: 422
+                  details: []
+    RateLimited:
+      description: "`code: rate_limited` — rate limit exceeded, retry later."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: rate_limited
+            message: Rate limit exceeded. Retry later.
+            data:
+              status: 429
+              details: []
+              retry_after: 60
+    InternalError:
+      description: "`code: internal_error` — unexpected server error (no details leaked)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: internal_error
+            message: Internal error.
+            data:
+              status: 500
+              details: []
+
+  schemas:
+
+    Error:
+      type: object
+      description: |
+        WordPress `WP_Error` REST serialization. The stable contract is `code`
+        plus `data.details[]`; `data` may carry additional documented fields
+        (see the individual responses).
+      required: [code, message, data]
+      properties:
+        code:
+          type: string
+          description: |
+            Stable error code. Known values: `validation_failed`, `not_found`,
+            `rule_violation`, `unpriceable`, `invalid_coupon`,
+            `unsupported_language`, `internal_error`, `hbook_ai_unauthorized`,
+            `https_required`, `rate_limited`, `quote_not_found`, `sold_out`,
+            `quote_consumed`, `quote_expired`, `approval_required`,
+            `idempotency_key_conflict`, `idempotency_in_progress`,
+            `booking_in_progress`, `price_drift`, `price_discrepancy`,
+            `invalid_access_token`, `access_token_revoked`,
+            `reservation_not_found`, `malformed_option`,
+            `adapter_invalid_response`, `outcome_unknown`, `adapter_error`,
+            `booking_failed`. Never renamed; only added to.
+        message:
+          type: string
+        data:
+          type: object
+          required: [status, details]
+          properties:
+            status:
+              type: integer
+              description: HTTP status code.
+            details:
+              type: array
+              description: |
+                Per-field stable validation codes. Known values:
+                `invalid_date_format`, `invalid_date_order`, `past_date`,
+                `invalid_guest_count`, `invalid_id`, `malformed_option`,
+                `invalid_option_quantity`, `invalid_coupon_code`,
+                `invalid_quote_id`, `invalid_idempotency_key`,
+                `unknown_parameter`, `invalid_language`,
+                `unsupported_language`, `invalid_email`,
+                `missing_required_field`, `unknown_field`,
+                `invalid_field_value`, `malformed_guest`.
+              items:
+                type: string
+            retry_after:
+              type: integer
+              description: Seconds to wait (rate_limited).
+            retryable:
+              type: boolean
+              description: Safe to retry with the same idempotency key (outcome_unknown / adapter_invalid_response).
+            allowed:
+              type: array
+              description: Active language slugs (unsupported_language).
+              items:
+                type: string
+            fields:
+              type: array
+              description: Discrepancy field names (price_drift).
+              items:
+                type: string
+            expected:
+              $ref: "#/components/schemas/Totals"
+            actual:
+              $ref: "#/components/schemas/Totals"
+            quote_totals:
+              $ref: "#/components/schemas/Totals"
+            actual_totals:
+              $ref: "#/components/schemas/Totals"
+            reservation:
+              $ref: "#/components/schemas/Reservation"
+            access_token:
+              type: string
+              description: Reservation access token (price_discrepancy).
+          additionalProperties: true
+
+    Totals:
+      type: object
+      required: [total, deposit]
+      properties:
+        total:
+          type: number
+          format: double
+        deposit:
+          type: number
+          format: double
+
+    Accommodation:
+      type: object
+      description: Accommodation type metadata. Ids are language-stable.
+      required: [id, title, content, language, language_fallback, occupancy, max_occupancy, max_adults, max_children, quantity]
+      properties:
+        id:
+          type: integer
+          description: Accommodation type id (canonical, stable across languages).
+        title:
+          type: string
+        content:
+          type: string
+          description: Description HTML (kses-filtered; no shortcodes/oEmbeds executed).
+        language:
+          type: string
+          description: Language slug the text fields are written in.
+        language_fallback:
+          type: boolean
+          description: True when no translation exists in the requested language (text falls back to the default).
+        occupancy:
+          type: integer
+          description: Standard occupancy.
+        max_occupancy:
+          type: integer
+        max_adults:
+          type: integer
+        max_children:
+          type: integer
+        quantity:
+          type: integer
+          description: Number of identical units in inventory.
+
+    OptionChoice:
+      type: object
+      required: [id, name, amount, amount_children]
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        amount:
+          type: number
+          format: double
+          description: Configured unit price (adults).
+        amount_children:
+          type: number
+          format: double
+          description: Configured unit price (children).
+
+    AccommodationOption:
+      type: object
+      description: |
+        Configured extra ("option") as accepted by `options` entries. Send
+        `{option_id, quantity}` for quantity-type options and presence-type
+        options (charge once, quantity 1), or `{option_id, choice_id}` for
+        multiple-choice options.
+      required: [id, name, choice_type, apply_to_type, link, amount, amount_children, quantity_max, quantity_max_child, choices]
+      properties:
+        id:
+          type: integer
+          description: option_id for `options` entries.
+        name:
+          type: string
+        choice_type:
+          type: string
+          description: "`single` (presence-type, charged once) or `multiple` (pick a choice)."
+        apply_to_type:
+          type: string
+          description: "`quantity`, `quantity-per-day`, or another apply mode."
+        link:
+          type: string
+        amount:
+          type: number
+          format: double
+        amount_children:
+          type: number
+          format: double
+        quantity_max:
+          type: integer
+        quantity_max_child:
+          type: integer
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/OptionChoice"
+
+    AccommodationDetail:
+      allOf:
+        - $ref: "#/components/schemas/Accommodation"
+        - type: object
+          properties:
+            options:
+              type: array
+              description: Configured extras (option/choice-id discovery).
+              items:
+                $ref: "#/components/schemas/AccommodationOption"
+
+    StaySearch:
+      type: object
+      required: [check_in, check_out, adults, children]
+      properties:
+        check_in:
+          type: string
+          format: date
+          pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+          description: Arrival date, YYYY-MM-DD (site-local, not in the past).
+        check_out:
+          type: string
+          format: date
+          pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+          description: Departure date, YYYY-MM-DD (after check_in).
+        adults:
+          type: integer
+          minimum: 1
+          description: Number of adults (>= 1).
+        children:
+          type: integer
+          minimum: 0
+          description: Number of children (>= 0).
+        lang:
+          type: string
+          description: "Language slug or locale for text fields (default: site default)."
+
+    AvailabilityResult:
+      type: object
+      required: [check_in, check_out, adults, children, results]
+      properties:
+        check_in:
+          type: string
+          format: date
+        check_out:
+          type: string
+          format: date
+        adults:
+          type: integer
+        children:
+          type: integer
+        results:
+          type: array
+          items:
+            type: object
+            required: [accommodation_id, title, available, unavailable_reason, message]
+            properties:
+              accommodation_id:
+                type: integer
+              title:
+                type: string
+              available:
+                type: boolean
+              unavailable_reason:
+                type: string
+                nullable: true
+                enum: ["booking_rule", "unpriceable"]
+                description: Why the candidate is not bookable (null when available).
+              message:
+                type: string
+                nullable: true
+              price:
+                type: object
+                description: Present when `available` is true; indicative only.
+                required: [accommodation_subtotal, currency, complete_quote_required]
+                properties:
+                  accommodation_subtotal:
+                    type: number
+                    format: double
+                  currency:
+                    type: string
+                  complete_quote_required:
+                    type: boolean
+                    description: Always true — use /price or /quotes for full totals.
+
+    OptionEntry:
+      type: object
+      description: |
+        One selected extra. Exactly one of `quantity` / `choice_id` per entry;
+        each option at most once (duplicates would double-charge).
+      required: [option_id]
+      properties:
+        option_id:
+          type: integer
+          minimum: 1
+        quantity:
+          type: integer
+          minimum: 0
+          description: Quantity-type (or presence-type with 1) options.
+        choice_id:
+          type: integer
+          minimum: 1
+          description: Multiple-choice options.
+
+    PriceRequest:
+      type: object
+      required: [accommodation_id, check_in, check_out, adults, children]
+      properties:
+        accommodation_id:
+          type: integer
+          minimum: 1
+          description: Accommodation type id (see GET /accommodations).
+        check_in:
+          type: string
+          format: date
+          description: Arrival date, YYYY-MM-DD (site-local, not in the past).
+        check_out:
+          type: string
+          format: date
+          description: Departure date, YYYY-MM-DD (after check_in).
+        adults:
+          type: integer
+          minimum: 1
+        children:
+          type: integer
+          minimum: 0
+        options:
+          type: array
+          items:
+            $ref: "#/components/schemas/OptionEntry"
+        coupon_code:
+          type: string
+          maxLength: 64
+          description: Optional coupon code (see POST /coupons/validate).
+
+    Quote:
+      type: object
+      description: |
+        Structured price composition mirroring HBook's own booking totals:
+        nights (+1 when HBook charges per day), options with the extras-fee
+        multiplier, coupon, global discount, "final" fees, currency rounding,
+        deposit, security bond on amounts due only.
+      required: [nights, pricing_nights, currency, rounding, accommodation_subtotal, options, options_subtotal, coupon, discount, fees_total, total, deposit, amount_to_pay, amount_to_pay_deposit]
+      properties:
+        nights:
+          type: integer
+        pricing_nights:
+          type: integer
+          description: Nights as priced (nights + 1 when HBook charges per day).
+        currency:
+          type: string
+        rounding:
+          type: string
+          enum: [integer, decimals]
+        accommodation_subtotal:
+          type: number
+          format: double
+        options:
+          type: array
+          description: Priced extras actually applied (zero-quantity entries omitted).
+          items:
+            type: object
+            required: [option_id, amount]
+            properties:
+              option_id:
+                type: integer
+              quantity:
+                type: integer
+              choice_id:
+                type: integer
+              amount:
+                type: number
+                format: double
+        options_subtotal:
+          type: number
+          format: double
+        coupon:
+          type: object
+          nullable: true
+          description: Present only when a coupon_code was supplied.
+          required: [code, value, applied]
+          properties:
+            code:
+              type: string
+            value:
+              type: number
+              format: double
+            applied:
+              type: boolean
+              description: False when the coupon did not apply (/price returns invalid_coupon then).
+        discount:
+          type: object
+          required: [amount, breakdown]
+          properties:
+            amount:
+              type: number
+              format: double
+            breakdown:
+              type: array
+              items: {}
+        fees_total:
+          type: number
+          format: double
+        total:
+          type: number
+          format: double
+        deposit:
+          type: number
+          format: double
+        amount_to_pay:
+          type: number
+          format: double
+          description: Total including security bond, when charged online.
+        amount_to_pay_deposit:
+          type: number
+          format: double
+          description: Deposit including security bond, when charged with the deposit.
+
+    QuoteSnapshot:
+      allOf:
+        - $ref: "#/components/schemas/Quote"
+        - type: object
+          description: Quote as stored on an issued quote (adds the availability snapshot).
+          properties:
+            availability:
+              type: object
+              required: [available, checked_at]
+              properties:
+                available:
+                  type: boolean
+                checked_at:
+                  type: string
+                  description: UTC timestamp (Y-m-d H:i:s) of the snapshot.
+
+    QuoteId:
+      type: string
+      pattern: "^qt_[0-9a-f]{32}$"
+      description: Server-issued quote id.
+
+    QuoteCreateRequest:
+      type: object
+      required: [accommodation_id, check_in, check_out, adults, children]
+      properties:
+        accommodation_id:
+          type: integer
+          minimum: 1
+        check_in:
+          type: string
+          format: date
+        check_out:
+          type: string
+          format: date
+        adults:
+          type: integer
+          minimum: 1
+        children:
+          type: integer
+          minimum: 0
+        options:
+          type: array
+          items:
+            $ref: "#/components/schemas/OptionEntry"
+        coupon_code:
+          type: string
+          maxLength: 64
+        lang:
+          type: string
+          description: |
+            Booking language (slug or locale): stored on the reservation and
+            used for its emails. Default: the site default language.
+
+    QuoteEnvelope:
+      type: object
+      required: [quote_id, state, expires_at, quote]
+      properties:
+        quote_id:
+          $ref: "#/components/schemas/QuoteId"
+        state:
+          type: string
+          enum: [open]
+        expires_at:
+          type: string
+          description: Expiry timestamp UTC (`Y-m-d H:i:s`), 20 minutes after issuance.
+          example: "2026-11-29 15:04:05"
+        quote:
+          $ref: "#/components/schemas/QuoteSnapshot"
+
+    QuoteRecord:
+      type: object
+      required: [quote_id, state, expires_at, request, quote]
+      properties:
+        quote_id:
+          $ref: "#/components/schemas/QuoteId"
+        state:
+          type: string
+          enum: [open, consumed, expired]
+        expires_at:
+          type: string
+          description: Expiry timestamp UTC (`Y-m-d H:i:s`).
+        request:
+          type: object
+          description: The canonical request this quote is bound to.
+          properties:
+            accommodation_id:
+              type: integer
+            check_in:
+              type: string
+              format: date
+            check_out:
+              type: string
+              format: date
+            adults:
+              type: integer
+            children:
+              type: integer
+            options:
+              type: array
+              items:
+                $ref: "#/components/schemas/OptionEntry"
+            coupon_code:
+              type: string
+            lang:
+              type: string
+        quote:
+          $ref: "#/components/schemas/QuoteSnapshot"
+
+    CouponValidateRequest:
+      type: object
+      required: [coupon_code, accommodation_id, check_in, check_out]
+      properties:
+        coupon_code:
+          type: string
+          maxLength: 64
+        accommodation_id:
+          type: integer
+          minimum: 1
+          description: Accommodation type id the stay would be booked for.
+        check_in:
+          type: string
+          format: date
+        check_out:
+          type: string
+          format: date
+
+    CouponValidateResult:
+      type: object
+      required: [valid, coupon]
+      properties:
+        valid:
+          type: boolean
+          enum: [true]
+        coupon:
+          type: object
+          required: [code, amount, amount_type]
+          properties:
+            code:
+              type: string
+            amount:
+              type: number
+              format: double
+              description: Configured coupon amount (percent value or fixed amount).
+            amount_type:
+              type: string
+              description: "`percent` or `fixed`."
+
+    Guest:
+      type: object
+      description: |
+        Guest details, validated strictly against the site's configured form
+        fields (GET /customer-fields). Unknown fields, markup, control
+        characters and wrong types are rejected. Field values for choice
+        fields must match a configured choice name.
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 200
+          description: Guest e-mail (customer upsert key). Required.
+        fields:
+          type: object
+          description: |
+            Map of customer field id => value (ids from GET /customer-fields).
+            Checkbox fields accept an array of choice names.
+          additionalProperties: true
+        additional_info:
+          type: object
+          description: Map of additional-booking-info field id => value.
+          additionalProperties: true
+        usa_state_iso:
+          type: string
+          pattern: "^[A-Z]{2}$"
+          description: US state code; only when the country field value is US.
+        canada_province_iso:
+          type: string
+          pattern: "^[A-Z]{2}$"
+          description: Canadian province code; only when the country field value is CA.
+
+    ReservationCreateRequest:
+      type: object
+      required: [quote_id, idempotency_key, guest_approved, guest]
+      properties:
+        quote_id:
+          $ref: "#/components/schemas/QuoteId"
+        idempotency_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: |
+            Client-chosen key making retries safe (printable ASCII). Same key
+            + payload replays the recorded response; a different payload on
+            the same key is a 409.
+        guest_approved:
+          type: boolean
+          description: Must be boolean `true` — the guest explicitly approved the quoted totals.
+          enum: [true]
+        guest:
+          $ref: "#/components/schemas/Guest"
+
+    Reservation:
+      type: object
+      description: |
+        Reservation as presented by the API: the actual HBook `status` verbatim
+        plus a coarse `derived_state`. "Confirmed" is never claimed merely
+        because an insert succeeded.
+      required: [id, reference, status, derived_state, check_in, check_out, nights, accommodation_id, accom_num, adults, children, price, deposit, paid, amount_to_pay, currency, payment_type, language, coupon, options, fees, additional_info, guest, received_on]
+      properties:
+        id:
+          type: integer
+        reference:
+          type: string
+          pattern: "^[A-Za-z0-9]{4,16}$"
+          description: Reservation reference (HBook alphanum id).
+        status:
+          type: string
+          enum: [new, confirmed, pending, waiting_payment, cancelled, multi_resa_pending]
+          description: Actual HBook status, verbatim.
+        derived_state:
+          type: string
+          enum: [request_received, confirmed, pending, awaiting_payment, cancelled, unknown]
+        check_in:
+          type: string
+          format: date
+        check_out:
+          type: string
+          format: date
+        nights:
+          type: integer
+        accommodation_id:
+          type: integer
+        accom_num:
+          type: integer
+          description: Booked unit number within the accommodation type.
+        adults:
+          type: integer
+        children:
+          type: integer
+        price:
+          type: number
+          format: double
+        deposit:
+          type: number
+          format: double
+        paid:
+          type: number
+          format: double
+        amount_to_pay:
+          type: number
+          format: double
+        currency:
+          type: string
+        payment_type:
+          type: string
+        language:
+          type: string
+          description: Booking language as HBook stored it (locale); selects email templates.
+        coupon:
+          type: object
+          nullable: true
+          required: [code, value]
+          properties:
+            code:
+              type: string
+            value:
+              type: number
+              format: double
+        options:
+          type: array
+          description: Stored extras (HBook's own option representation).
+          items: {}
+        fees:
+          type: array
+          items: {}
+        additional_info:
+          type: object
+          additionalProperties: true
+        guest:
+          type: object
+          required: [email, fields]
+          properties:
+            email:
+              type: string
+            fields:
+              type: object
+              description: Map of customer field id => value.
+              additionalProperties: true
+        received_on:
+          type: string
+          description: When the booking was received (`Y-m-d H:i:s`).
+
+    ReservationCreated:
+      type: object
+      description: Successful booking outcome (201 created / 200 recovered or replayed).
+      required: [reservation, access_token, quote_id, correlation_id, outcome]
+      properties:
+        reservation:
+          $ref: "#/components/schemas/Reservation"
+        access_token:
+          type: string
+          description: |
+            One-time reservation access token — required (as the
+            `X-Reservation-Token` header) to read the reservation back via
+            GET /reservations/{reference}. Store it; it cannot be re-issued.
+        quote_id:
+          $ref: "#/components/schemas/QuoteId"
+        correlation_id:
+          type: string
+          description: Server correlation id (audit trail), `cr_` + hex.
+        outcome:
+          type: string
+          enum: [created, recovered]
+          description: |
+            `created` — booked in this call. `recovered` — an earlier attempt
+            with the same idempotency key had created the reservation but the
+            response was lost.
+
+    CustomerField:
+      type: object
+      required: [id, type, name, required, choices]
+      properties:
+        id:
+          type: string
+          description: Field id to use as key in `guest.fields` / `guest.additional_info`.
+          example: first_name
+        type:
+          type: string
+          description: Field type (text, textarea, number, checkbox, country_select, ...).
+        name:
+          type: string
+          description: Configured label / choice vocabulary.
+        required:
+          type: boolean
+        choices:
+          type: array
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id:
+                type: integer
+              name:
+                type: string
+
+    CustomerFields:
+      type: object
+      required: [customer_fields, additional_info_fields, notes]
+      properties:
+        customer_fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/CustomerField"
+        additional_info_fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/CustomerField"
+        notes:
+          type: object
+          required: [email_field, region_fields]
+          properties:
+            email_field:
+              type: string
+              description: The customer field id doubling as the e-mail (always `email`).
+            region_fields:
+              type: array
+              items:
+                type: string
+              description: Region sub-selects (usa_state_iso, canada_province_iso).
+
+    Language:
+      type: object
+      required: [slug, locale, name, default]
+      properties:
+        slug:
+          type: string
+          description: URL-style language slug — the primary `lang` vocabulary.
+          example: fr
+        locale:
+          type: string
+          description: Canonical locale — also accepted by `lang` (case-insensitive).
+          example: fr_FR
+        name:
+          type: string
+          description: Human-readable language name.
+          example: Français
+        default:
+          type: boolean
+          description: True for the site default language.
+
+    Languages:
+      type: object
+      required: [default, languages, notes]
+      properties:
+        default:
+          type: string
+          description: Slug of the site default language (used when `lang` is omitted).
+          example: en
+        languages:
+          type: array
+          items:
+            $ref: "#/components/schemas/Language"
+        notes:
+          type: object
+          required: [lang_parameter, fallback]
+          properties:
+            lang_parameter:
+              type: string
+              description: How to address a language in `lang` (slug or locale).
+            fallback:
+              type: string
+              description: "Fallback behaviour for untranslated text (`language_fallback: true`)."
+
+    ArdEntry:
+      type: object
+      description: One ARD entry (Agentic Resource Discovery).
+      required: [identifier, displayName, type, url]
+      properties:
+        identifier:
+          type: string
+          description: Domain-anchored discovery handle (urn:air:<publisher>:<name>).
+          example: urn:air:example.com:hbook-ai/mcp
+        displayName:
+          type: string
+        type:
+          type: string
+          description: Artifact type as an IANA media type.
+          example: application/mcp-server-card+json
+        url:
+          type: string
+          description: Where the artifact lives.
+        capabilities:
+          type: array
+          items:
+            type: string
+          description: Short capability tokens (MCP tool names).
+        description:
+          type: string
+        representativeQueries:
+          type: array
+          items:
+            type: string
+          description: Sample natural-language queries this resource serves (2-5).
+
+    ArdManifest:
+      type: object
+      description: The /.well-known/ard.json document.
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArdEntry"
+
+    ProtectedResourceMetadata:
+      type: object
+      description: The /.well-known/oauth-protected-resource document (RFC 9728).
+      required: [resource, authorization_servers, scopes_supported, bearer_methods_supported]
+      properties:
+        resource:
+          type: string
+          description: The protected resource's canonical identifier (RFC 8707).
+        authorization_servers:
+          type: array
+          description: |
+            OAuth authorization server issuer URLs (RFC 8414). Empty until an
+            issuer is configured — API keys are the credential today.
+          items:
+            type: string
+        scopes_supported:
+          type: array
+          items:
+            type: string
+          description: Scopes this resource understands (`read`, `quote`, `book`).
+        bearer_methods_supported:
+          type: array
+          items:
+            type: string
+          description: "How tokens travel — `header` (`Authorization: Bearer ...`)."
